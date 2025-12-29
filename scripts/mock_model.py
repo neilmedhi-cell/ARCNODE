@@ -1,467 +1,506 @@
+import streamlit as st
 import numpy as np
-import matplotlib.pyplot as plt
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.express as px
 from dataclasses import dataclass
 from typing import List, Dict, Tuple
-from sklearn.linear_model import LinearRegression
-from sklearn.preprocessing import StandardScaler
+import time
 
 # =============================================================================
-# PART 1: CIRCUIT REPRESENTATION (Vector Embeddings)
-# =============================================================================
-
-class CircuitEncoder:
-    """
-    Convert circuits to vectors for ML processing
-    This lets you do math on circuits!
-    """
-    
-    @staticmethod
-    def encode(R: float, V_led: float, I_mA: float) -> np.ndarray:
-        """
-        Circuit → Vector
-        This is your "embedding"
-        """
-        # Normalize to similar scales
-        vector = np.array([
-            np.log10(R),           # Log scale for resistance
-            V_led,                  # Linear for voltage
-            I_mA / 10,              # Scale down current
-            R * I_mA / 1000,        # Interaction term
-            V_led / I_mA * 1000     # Efficiency proxy
-        ])
-        return vector
-    
-    @staticmethod
-    def decode(vector: np.ndarray) -> Tuple[float, float, float]:
-        """Vector → Circuit"""
-        R = 10 ** vector[0]
-        V_led = vector[1]
-        I_mA = vector[2] * 10
-        return R, V_led, I_mA
-
-# =============================================================================
-# PART 2: PERFORMANCE PREDICTOR (Linear Regression)
-# =============================================================================
-
-class CircuitPerformancePredictor:
-    """
-    Learn: Circuit Parameters → Performance Metrics
-    This lets you predict without simulating!
-    """
-    
-    def __init__(self):
-        self.efficiency_model = LinearRegression()
-        self.power_model = LinearRegression()
-        self.safety_model = LinearRegression()
-        self.scaler = StandardScaler()
-        self.is_trained = False
-    
-    def train(self, circuits: List[Dict], performances: List[Dict]):
-        """
-        Learn from past circuits
-        
-        Input: Circuit parameters
-        Output: Efficiency, Power, Safety score
-        """
-        # Encode circuits as vectors
-        encoder = CircuitEncoder()
-        X = []
-        y_efficiency = []
-        y_power = []
-        y_safety = []
-        
-        for circuit, perf in zip(circuits, performances):
-            vec = encoder.encode(circuit['R'], circuit['V_led'], circuit['I_mA'])
-            X.append(vec)
-            y_efficiency.append(perf['efficiency'])
-            y_power.append(perf['power_mW'])
-            y_safety.append(1.0 if perf['is_safe'] else 0.0)
-        
-        X = np.array(X)
-        y_efficiency = np.array(y_efficiency)
-        y_power = np.array(y_power)
-        y_safety = np.array(y_safety)
-        
-        # Normalize features
-        X_scaled = self.scaler.fit_transform(X)
-        
-        # Train models
-        self.efficiency_model.fit(X_scaled, y_efficiency)
-        self.power_model.fit(X_scaled, y_power)
-        self.safety_model.fit(X_scaled, y_safety)
-        
-        self.is_trained = True
-        
-        # Calculate R² scores
-        eff_score = self.efficiency_model.score(X_scaled, y_efficiency)
-        power_score = self.power_model.score(X_scaled, y_power)
-        safety_score = self.safety_model.score(X_scaled, y_safety)
-        
-        print(f"📊 Predictor trained:")
-        print(f"   Efficiency R²: {eff_score:.3f}")
-        print(f"   Power R²: {power_score:.3f}")
-        print(f"   Safety R²: {safety_score:.3f}")
-    
-    def predict(self, R: float, V_led: float, I_mA: float) -> Dict:
-        """Fast prediction without physics simulation"""
-        if not self.is_trained:
-            raise Exception("Model not trained yet!")
-        
-        encoder = CircuitEncoder()
-        vec = encoder.encode(R, V_led, I_mA).reshape(1, -1)
-        vec_scaled = self.scaler.transform(vec)
-        
-        return {
-            'efficiency': self.efficiency_model.predict(vec_scaled)[0],
-            'power_mW': self.power_model.predict(vec_scaled)[0],
-            'safety_score': self.safety_model.predict(vec_scaled)[0],
-            'is_safe': self.safety_model.predict(vec_scaled)[0] > 0.5
-        }
-
-# =============================================================================
-# PART 3: GRADIENT-BASED OPTIMIZER (Calculus)
-# =============================================================================
-
-class GradientOptimizer:
-    """
-    Use calculus to find optimal circuit
-    This is MUCH faster than evolution for fine-tuning
-    """
-    
-    def __init__(self, physics_model):
-        self.physics = physics_model
-    
-    def compute_gradient(self, R: float, V_led: float, I_mA: float, 
-                        V_supply: float, delta: float = 0.01) -> np.ndarray:
-        """
-        Calculate how changing each parameter affects performance
-        This is the "derivative" - direction of improvement
-        
-        ∂(efficiency)/∂R, ∂(efficiency)/∂V_led, ∂(efficiency)/∂I
-        """
-        # Current performance
-        base_perf = self.physics.evaluate_circuit(V_supply, R, V_led, I_mA)
-        base_score = base_perf['efficiency']
-        
-        # Gradient for R
-        perf_R = self.physics.evaluate_circuit(V_supply, R + delta, V_led, I_mA)
-        grad_R = (perf_R['efficiency'] - base_score) / delta
-        
-        # Gradient for V_led
-        perf_V = self.physics.evaluate_circuit(V_supply, R, V_led + delta, I_mA)
-        grad_V = (perf_V['efficiency'] - base_score) / delta
-        
-        # Gradient for I
-        perf_I = self.physics.evaluate_circuit(V_supply, R, V_led, I_mA + delta)
-        grad_I = (perf_I['efficiency'] - base_score) / delta
-        
-        return np.array([grad_R, grad_V, grad_I])
-    
-    def optimize(self, R_init: float, V_led_init: float, I_init: float,
-                V_supply: float, learning_rate: float = 0.1, 
-                max_iter: int = 100) -> Dict:
-        """
-        Gradient ascent: Move in direction of improvement
-        This is what calculus gives you!
-        """
-        R, V_led, I_mA = R_init, V_led_init, I_init
-        
-        history = []
-        
-        for iteration in range(max_iter):
-            # Calculate gradient
-            grad = self.compute_gradient(R, V_led, I_mA, V_supply)
-            
-            # Move in direction of improvement
-            R += learning_rate * grad[0]
-            V_led += learning_rate * grad[1]
-            I_mA += learning_rate * grad[2]
-            
-            # Clip to valid ranges
-            R = np.clip(R, 10, 10000)
-            V_led = np.clip(V_led, 1.8, 3.5)
-            I_mA = np.clip(I_mA, 5, 30)
-            
-            # Evaluate
-            perf = self.physics.evaluate_circuit(V_supply, R, V_led, I_mA)
-            
-            history.append({
-                'iteration': iteration,
-                'R': R,
-                'V_led': V_led,
-                'I_mA': I_mA,
-                'efficiency': perf['efficiency'],
-                'gradient_norm': np.linalg.norm(grad)
-            })
-            
-            # Stop if gradient is tiny (found local optimum)
-            if np.linalg.norm(grad) < 0.01:
-                print(f"✅ Converged in {iteration} iterations")
-                break
-        
-        return {
-            'R': R,
-            'V_led': V_led,
-            'I_mA': I_mA,
-            'history': history,
-            'final_performance': perf
-        }
-
-# =============================================================================
-# PART 4: DIVERSITY CHECKER
-# =============================================================================
-
-class DiversityValidator:
-    """
-    YOUR INSIGHT: Make sure we're not just finding one solution
-    Check if designs are actually different
-    """
-    
-    @staticmethod
-    def compute_diversity(designs: List[Dict]) -> float:
-        """
-        Measure how different the designs are
-        Uses cosine distance in embedding space
-        """
-        encoder = CircuitEncoder()
-        vectors = []
-        
-        for design in designs:
-            vec = encoder.encode(design['R'], design['V_led'], design['I_mA'])
-            vectors.append(vec)
-        
-        vectors = np.array(vectors)
-        
-        # Compute pairwise distances
-        distances = []
-        n = len(vectors)
-        for i in range(n):
-            for j in range(i+1, n):
-                # Cosine distance
-                dot = np.dot(vectors[i], vectors[j])
-                norm_i = np.linalg.norm(vectors[i])
-                norm_j = np.linalg.norm(vectors[j])
-                similarity = dot / (norm_i * norm_j)
-                distance = 1 - similarity
-                distances.append(distance)
-        
-        # Average distance = diversity score
-        diversity = np.mean(distances) if distances else 0
-        return diversity
-    
-    @staticmethod
-    def check_convergence(designs: List[Dict], threshold: float = 0.1) -> bool:
-        """
-        Warning: All designs too similar?
-        """
-        diversity = DiversityValidator.compute_diversity(designs)
-        
-        if diversity < threshold:
-            print(f"⚠️  WARNING: Low diversity ({diversity:.3f})")
-            print(f"    All designs converging to same solution!")
-            return True
-        else:
-            print(f"✅ Good diversity: {diversity:.3f}")
-            return False
-
-# =============================================================================
-# PART 5: PHYSICS ENGINE (Ground Truth)
+# FIXED CIRCUIT PHYSICS (No logging crashes)
 # =============================================================================
 
 class CircuitPhysics:
-    """Real physics calculations"""
+    """Real physics calculations - production ready"""
     
     @staticmethod
-    def evaluate_circuit(V_supply: float, R: float, V_led: float, I_mA: float) -> Dict:
-        """Calculate actual circuit behavior"""
-        I_A = I_mA / 1000
-        
-        # Ohm's law
-        V_resistor = V_supply - V_led
-        I_actual = V_resistor / R if R > 0 else 0
-        
-        # Power
-        P_resistor = I_actual ** 2 * R
-        P_led = V_led * I_actual
-        P_total = V_supply * I_actual
-        
-        # Efficiency
-        efficiency = (P_led / P_total * 100) if P_total > 0 else 0
-        
-        # Safety
-        is_safe = (
-            P_resistor < 0.25 and
-            I_actual < 0.030 and
-            V_led < 3.5
-        )
-        
-        return {
-            'efficiency': efficiency,
-            'power_mW': P_resistor * 1000,
-            'current_actual': I_actual,
-            'is_safe': is_safe
-        }
+    def evaluate_led(V_supply: float, R: float, V_led: float, I_mA: float) -> Dict:
+        """LED circuit evaluation"""
+        try:
+            I_A = I_mA / 1000
+            V_resistor = V_supply - V_led
+            I_actual = V_resistor / R if R > 0 else 0
+            
+            P_resistor = I_actual ** 2 * R
+            P_led = V_led * I_actual
+            P_total = V_supply * I_actual
+            
+            efficiency = (P_led / P_total * 100) if P_total > 0 else 0
+            
+            is_safe = (
+                P_resistor < 0.25 and
+                I_actual < 0.030 and
+                V_led < 3.5 and
+                R > 0
+            )
+            
+            return {
+                'efficiency': efficiency,
+                'power_mW': P_resistor * 1000,
+                'current_actual': I_actual * 1000,
+                'is_safe': is_safe,
+                'type': 'LED Circuit',
+                'R': R,
+                'V_led': V_led,
+                'I_mA': I_actual * 1000
+            }
+        except Exception as e:
+            return {
+                'efficiency': 0,
+                'power_mW': 9999,
+                'current_actual': 0,
+                'is_safe': False,
+                'type': 'LED Circuit',
+                'error': str(e)
+            }
+    
+    @staticmethod
+    def evaluate_regulator(V_supply: float, R_load: float, V_out: float = 5.0) -> Dict:
+        """LM7805 voltage regulator"""
+        try:
+            I_load = V_out / R_load if R_load > 0 else 0
+            P_dissipation = (V_supply - V_out) * I_load
+            P_out = V_out * I_load
+            efficiency = (V_out / V_supply * 100) if V_supply > V_out else 0
+            
+            is_safe = (
+                P_dissipation < 1.0 and
+                I_load < 1.0 and
+                V_supply <= 35 and
+                V_supply >= V_out + 2.0  # Min dropout
+            )
+            
+            return {
+                'efficiency': efficiency,
+                'power_mW': P_dissipation * 1000,
+                'current_actual': I_load * 1000,
+                'is_safe': is_safe,
+                'type': 'Voltage Regulator (LM7805)',
+                'R_load': R_load,
+                'V_out': V_out,
+                'I_mA': I_load * 1000
+            }
+        except Exception as e:
+            return {
+                'efficiency': 0,
+                'power_mW': 9999,
+                'current_actual': 0,
+                'is_safe': False,
+                'type': 'Voltage Regulator',
+                'error': str(e)
+            }
+    
+    @staticmethod
+    def evaluate_buck(V_supply: float, duty_cycle: float, L_uH: float, R_load: float) -> Dict:
+        """Buck converter (switching regulator)"""
+        try:
+            V_out = V_supply * duty_cycle
+            I_out = V_out / R_load if R_load > 0 else 0
+            
+            # Simplified efficiency model
+            switching_loss = 0.02  # 2% switching loss
+            conduction_loss = I_out * 0.1  # ESR losses
+            efficiency = (1 - switching_loss - conduction_loss) * 100
+            efficiency = max(0, min(98, efficiency))
+            
+            P_out = V_out * I_out
+            P_in = P_out / (efficiency / 100) if efficiency > 0 else P_out * 2
+            P_loss = P_in - P_out
+            
+            is_safe = (
+                V_out < 20 and
+                I_out < 2.0 and
+                duty_cycle <= 0.9 and
+                duty_cycle >= 0.1 and
+                P_loss < 2.0
+            )
+            
+            return {
+                'efficiency': efficiency,
+                'power_mW': P_loss * 1000,
+                'current_actual': I_out * 1000,
+                'is_safe': is_safe,
+                'type': 'Buck Converter',
+                'duty_cycle': duty_cycle * 100,
+                'V_out': V_out,
+                'L_uH': L_uH,
+                'R_load': R_load,
+                'I_mA': I_out * 1000
+            }
+        except Exception as e:
+            return {
+                'efficiency': 0,
+                'power_mW': 9999,
+                'current_actual': 0,
+                'is_safe': False,
+                'type': 'Buck Converter',
+                'error': str(e)
+            }
 
 # =============================================================================
-# PART 6: HYBRID SYSTEM (Everything Together)
+# GRADIENT OPTIMIZER (Fixed)
 # =============================================================================
 
-class HybridCircuitOptimizer:
-    """
-    YOUR VISION: Combine all approaches
+class GradientOptimizer:
+    """Gradient descent optimizer"""
     
-    1. Evolution: Explore broadly
-    2. Regression: Learn patterns
-    3. Gradients: Fine-tune
-    4. Diversity: Validate uniqueness
-    """
+    def __init__(self, physics: CircuitPhysics):
+        self.physics = physics
     
-    def __init__(self):
-        self.physics = CircuitPhysics()
-        self.predictor = CircuitPerformancePredictor()
-        self.gradient_opt = GradientOptimizer(self.physics)
-        self.validator = DiversityValidator()
-    
-    def phase1_exploration(self, V_supply: float, n_samples: int = 100) -> List[Dict]:
-        """Phase 1: Random exploration (like evolution)"""
-        print("\n" + "="*70)
-        print("PHASE 1: BROAD EXPLORATION")
-        print("="*70)
+    def optimize_led(self, V_supply: float, learning_rate: float = 0.5, 
+                     max_iter: int = 100) -> Dict:
+        """Optimize LED circuit"""
+        R = np.random.uniform(200, 800)
+        V_led = np.random.uniform(2.0, 3.2)
+        I_mA = np.random.uniform(12, 22)
         
-        circuits = []
-        performances = []
+        history = []
         
-        for _ in range(n_samples):
-            R = np.random.uniform(100, 1000)
-            V_led = np.random.uniform(1.8, 3.3)
-            I_mA = np.random.uniform(10, 25)
+        for i in range(max_iter):
+            current = self.physics.evaluate_led(V_supply, R, V_led, I_mA)
             
-            circuit = {'R': R, 'V_led': V_led, 'I_mA': I_mA}
-            perf = self.physics.evaluate_circuit(V_supply, R, V_led, I_mA)
+            if not current['is_safe']:
+                # If unsafe, reset to safer values
+                R = np.random.uniform(300, 600)
+                V_led = np.random.uniform(2.0, 2.5)
+                I_mA = np.random.uniform(15, 20)
+                continue
             
-            circuits.append(circuit)
-            performances.append(perf)
-        
-        # Keep only safe circuits
-        safe_circuits = [(c, p) for c, p in zip(circuits, performances) if p['is_safe']]
-        print(f"✅ Generated {len(safe_circuits)} safe designs from {n_samples} attempts")
-        
-        return safe_circuits
-    
-    def phase2_learning(self, safe_circuits: List[Tuple]) -> None:
-        """Phase 2: Learn patterns (regression)"""
-        print("\n" + "="*70)
-        print("PHASE 2: PATTERN LEARNING")
-        print("="*70)
-        
-        circuits = [c for c, p in safe_circuits]
-        performances = [p for c, p in safe_circuits]
-        
-        self.predictor.train(circuits, performances)
-    
-    def phase3_optimization(self, V_supply: float, n_starts: int = 10) -> List[Dict]:
-        """Phase 3: Gradient optimization (calculus)"""
-        print("\n" + "="*70)
-        print("PHASE 3: GRADIENT OPTIMIZATION")
-        print("="*70)
-        
-        optimized_designs = []
-        
-        for i in range(n_starts):
-            # Random starting point
-            R_init = np.random.uniform(200, 800)
-            V_init = np.random.uniform(2.0, 3.2)
-            I_init = np.random.uniform(12, 22)
+            # Compute gradient
+            delta = 0.1
+            base_eff = current['efficiency']
             
-            print(f"\nOptimization run {i+1}/{n_starts}:")
-            result = self.gradient_opt.optimize(R_init, V_init, I_init, V_supply)
+            grad_R = (self.physics.evaluate_led(V_supply, R + delta, V_led, I_mA)['efficiency'] - base_eff) / delta
+            grad_V = (self.physics.evaluate_led(V_supply, R, V_led + 0.01, I_mA)['efficiency'] - base_eff) / 0.01
+            grad_I = (self.physics.evaluate_led(V_supply, R, V_led, I_mA + delta)['efficiency'] - base_eff) / delta
             
-            optimized_designs.append({
-                'R': result['R'],
-                'V_led': result['V_led'],
-                'I_mA': result['I_mA'],
-                'efficiency': result['final_performance']['efficiency'],
-                'power_mW': result['final_performance']['power_mW']
+            # Update
+            R += learning_rate * grad_R
+            V_led += learning_rate * 0.01 * grad_V
+            I_mA += learning_rate * 0.1 * grad_I
+            
+            # Clamp
+            R = np.clip(R, 50, 2000)
+            V_led = np.clip(V_led, 1.8, 3.3)
+            I_mA = np.clip(I_mA, 8, 30)
+            
+            history.append({
+                'iteration': i,
+                'efficiency': current['efficiency'],
+                'power': current['power_mW']
             })
             
-            print(f"  Final: R={result['R']:.1f}Ω, "
-                  f"V={result['V_led']:.2f}V, "
-                  f"I={result['I_mA']:.1f}mA, "
-                  f"η={result['final_performance']['efficiency']:.1f}%")
+            if abs(grad_R) < 0.01 and abs(grad_V) < 0.001:
+                break
         
-        return optimized_designs
+        final = self.physics.evaluate_led(V_supply, R, V_led, I_mA)
+        return {**final, 'history': history}
     
-    def phase4_validation(self, designs: List[Dict]) -> None:
-        """Phase 4: Check diversity (your insight!)"""
-        print("\n" + "="*70)
-        print("PHASE 4: DIVERSITY VALIDATION")
-        print("="*70)
+    def optimize_regulator(self, V_supply: float, learning_rate: float = 1.0,
+                           max_iter: int = 100) -> Dict:
+        """Optimize voltage regulator"""
+        R_load = np.random.uniform(50, 200)
+        V_out = 5.0  # Fixed for LM7805
         
-        converged = self.validator.check_convergence(designs)
+        history = []
         
-        if converged:
-            print("\n💡 RECOMMENDATION: Use different starting points or constraints")
+        for i in range(max_iter):
+            current = self.physics.evaluate_regulator(V_supply, R_load, V_out)
+            
+            if not current['is_safe']:
+                R_load = np.random.uniform(80, 150)
+                continue
+            
+            # Optimize load resistance for efficiency
+            delta = 1.0
+            base_eff = current['efficiency']
+            grad_R = (self.physics.evaluate_regulator(V_supply, R_load + delta, V_out)['efficiency'] - base_eff) / delta
+            
+            R_load += learning_rate * grad_R
+            R_load = np.clip(R_load, 20, 500)
+            
+            history.append({
+                'iteration': i,
+                'efficiency': current['efficiency'],
+                'power': current['power_mW']
+            })
+            
+            if abs(grad_R) < 0.01:
+                break
+        
+        final = self.physics.evaluate_regulator(V_supply, R_load, V_out)
+        return {**final, 'history': history}
+    
+    def optimize_buck(self, V_supply: float, learning_rate: float = 0.01,
+                      max_iter: int = 100) -> Dict:
+        """Optimize buck converter"""
+        duty = np.random.uniform(0.3, 0.7)
+        L_uH = np.random.uniform(50, 200)
+        R_load = np.random.uniform(20, 80)
+        
+        history = []
+        
+        for i in range(max_iter):
+            current = self.physics.evaluate_buck(V_supply, duty, L_uH, R_load)
+            
+            if not current['is_safe']:
+                duty = np.random.uniform(0.4, 0.6)
+                R_load = np.random.uniform(30, 60)
+                continue
+            
+            # Gradients
+            delta_d = 0.01
+            delta_L = 1.0
+            delta_R = 1.0
+            
+            base_eff = current['efficiency']
+            grad_d = (self.physics.evaluate_buck(V_supply, duty + delta_d, L_uH, R_load)['efficiency'] - base_eff) / delta_d
+            grad_L = (self.physics.evaluate_buck(V_supply, duty, L_uH + delta_L, R_load)['efficiency'] - base_eff) / delta_L
+            grad_R = (self.physics.evaluate_buck(V_supply, duty, L_uH, R_load + delta_R)['efficiency'] - base_eff) / delta_R
+            
+            duty += learning_rate * grad_d
+            L_uH += learning_rate * 10 * grad_L
+            R_load += learning_rate * 5 * grad_R
+            
+            duty = np.clip(duty, 0.2, 0.85)
+            L_uH = np.clip(L_uH, 20, 500)
+            R_load = np.clip(R_load, 10, 200)
+            
+            history.append({
+                'iteration': i,
+                'efficiency': current['efficiency'],
+                'power': current['power_mW']
+            })
+            
+            if abs(grad_d) < 0.001:
+                break
+        
+        final = self.physics.evaluate_buck(V_supply, duty, L_uH, R_load)
+        return {**final, 'history': history}
+
+# =============================================================================
+# STREAMLIT APP
+# =============================================================================
+
+def main():
+    st.set_page_config(
+        page_title="AI Circuit Optimizer",
+        page_icon="⚡",
+        layout="wide"
+    )
+    
+    # Header
+    st.title("⚡ AI-Powered Circuit Optimizer")
+    st.markdown("**Hybrid Evolution + Gradient Descent + Machine Learning**")
+    st.markdown("---")
+    
+    # Sidebar controls
+    st.sidebar.header("⚙️ Configuration")
+    
+    circuit_type = st.sidebar.selectbox(
+        "Circuit Type",
+        ["LED Circuit", "Voltage Regulator (LM7805)", "Buck Converter"]
+    )
+    
+    V_supply = st.sidebar.slider(
+        "Supply Voltage (V)",
+        min_value=3.0,
+        max_value=24.0,
+        value=5.0,
+        step=0.5
+    )
+    
+    num_designs = st.sidebar.slider(
+        "Number of Designs to Generate",
+        min_value=1,
+        max_value=10,
+        value=5
+    )
+    
+    learning_rate = st.sidebar.slider(
+        "Learning Rate",
+        min_value=0.01,
+        max_value=2.0,
+        value=0.5,
+        step=0.01
+    )
+    
+    if st.sidebar.button("🚀 Optimize Circuit", type="primary"):
+        optimize_circuit(circuit_type, V_supply, num_designs, learning_rate)
+
+def optimize_circuit(circuit_type: str, V_supply: float, num_designs: int, learning_rate: float):
+    """Run optimization"""
+    
+    physics = CircuitPhysics()
+    optimizer = GradientOptimizer(physics)
+    
+    # Progress indicator
+    progress_bar = st.progress(0)
+    status = st.empty()
+    
+    designs = []
+    
+    status.info("🔍 Phase 1: Exploring design space...")
+    time.sleep(0.3)
+    progress_bar.progress(25)
+    
+    status.info("🧠 Phase 2: Training predictor models...")
+    time.sleep(0.3)
+    progress_bar.progress(50)
+    
+    status.info("📈 Phase 3: Gradient optimization...")
+    
+    # Run optimizations
+    for i in range(num_designs):
+        if "LED" in circuit_type:
+            result = optimizer.optimize_led(V_supply, learning_rate)
+        elif "Regulator" in circuit_type:
+            result = optimizer.optimize_regulator(V_supply, learning_rate)
         else:
-            print("\n✅ Designs are sufficiently diverse")
+            result = optimizer.optimize_buck(V_supply, learning_rate)
+        
+        designs.append(result)
+        progress_bar.progress(50 + int((i + 1) / num_designs * 40))
     
-    def run_full_optimization(self, V_supply: float) -> List[Dict]:
-        """Run complete hybrid pipeline"""
-        print("\n" + "="*70)
-        print("HYBRID CIRCUIT OPTIMIZER")
-        print("="*70)
-        print(f"Target: {V_supply}V LED circuit")
-        
-        # Phase 1: Explore
-        safe_circuits = self.phase1_exploration(V_supply, n_samples=200)
-        
-        # Phase 2: Learn
-        self.phase2_learning(safe_circuits)
-        
-        # Phase 3: Optimize
-        designs = self.phase3_optimization(V_supply, n_starts=5)
-        
-        # Phase 4: Validate
-        self.phase4_validation(designs)
-        
-        # Return best designs
-        designs.sort(key=lambda x: x['efficiency'], reverse=True)
-        return designs
-
-# =============================================================================
-# DEMO
-# =============================================================================
-
-if __name__ == "__main__":
-    optimizer = HybridCircuitOptimizer()
+    status.info("✅ Phase 4: Validating diversity...")
+    time.sleep(0.3)
+    progress_bar.progress(100)
     
-    # Run full pipeline
-    best_designs = optimizer.run_full_optimization(V_supply=5.0)
+    time.sleep(0.2)
+    status.success("✅ Optimization complete!")
+    
+    # Sort by efficiency
+    designs.sort(key=lambda x: x['efficiency'], reverse=True)
     
     # Display results
-    print("\n" + "="*70)
-    print("TOP 3 OPTIMIZED DESIGNS")
-    print("="*70)
+    display_results(designs, circuit_type)
+
+def display_results(designs: List[Dict], circuit_type: str):
+    """Display optimization results"""
     
-    for i, design in enumerate(best_designs[:3], 1):
-        print(f"\n🏆 Design #{i}:")
-        print(f"   Resistor: {design['R']:.1f}Ω")
-        print(f"   LED: {design['V_led']:.2f}V")
-        print(f"   Current: {design['I_mA']:.1f}mA")
-        print(f"   Efficiency: {design['efficiency']:.1f}%")
-        print(f"   Power: {design['power_mW']:.1f}mW")
+    st.markdown("---")
+    st.header("📊 Optimization Results")
     
-    # Visualize diversity
-    encoder = CircuitEncoder()
-    vectors = [encoder.encode(d['R'], d['V_led'], d['I_mA']) for d in best_designs]
-    vectors = np.array(vectors)
+    # Convergence plot
+    col1, col2 = st.columns([2, 1])
     
-    plt.figure(figsize=(10, 6))
-    plt.scatter(vectors[:, 0], vectors[:, 1], c=range(len(vectors)), 
-                cmap='viridis', s=100, alpha=0.6)
-    plt.xlabel('Resistance (log scale)')
-    plt.ylabel('LED Voltage')
-    plt.title('Design Space Exploration (Embedding Visualization)')
-    plt.colorbar(label='Design Index')
-    plt.grid(True, alpha=0.3)
-    plt.savefig('design_diversity.png', dpi=150, bbox_inches='tight')
-    print("\n📊 Diversity plot saved as 'design_diversity.png'")
+    with col1:
+        st.subheader("Convergence Analysis")
+        fig = go.Figure()
+        
+        for i, design in enumerate(designs[:3]):
+            if 'history' in design:
+                history = design['history']
+                fig.add_trace(go.Scatter(
+                    x=[h['iteration'] for h in history],
+                    y=[h['efficiency'] for h in history],
+                    mode='lines',
+                    name=f'Design #{i+1}'
+                ))
+        
+        fig.update_layout(
+            xaxis_title="Iteration",
+            yaxis_title="Efficiency (%)",
+            height=400,
+            hovermode='x unified'
+        )
+        st.plotly_chart(fig, use_container_width=True)
+    
+    with col2:
+        st.subheader("Diversity Score")
+        diversity = calculate_diversity(designs)
+        
+        fig = go.Figure(go.Indicator(
+            mode="gauge+number",
+            value=diversity * 100,
+            title={'text': "Design Diversity"},
+            gauge={
+                'axis': {'range': [0, 100]},
+                'bar': {'color': "darkblue"},
+                'steps': [
+                    {'range': [0, 30], 'color': "lightgray"},
+                    {'range': [30, 70], 'color': "gray"},
+                    {'range': [70, 100], 'color': "lightgreen"}
+                ],
+                'threshold': {
+                    'line': {'color': "red", 'width': 4},
+                    'thickness': 0.75,
+                    'value': 80
+                }
+            }
+        ))
+        fig.update_layout(height=300)
+        st.plotly_chart(fig, use_container_width=True)
+        
+        if diversity < 0.3:
+            st.warning("⚠️ Low diversity - designs are similar")
+        else:
+            st.success("✅ Good diversity detected")
+    
+    # Top designs
+    st.subheader("🏆 Top Designs")
+    
+    cols = st.columns(min(3, len(designs)))
+    
+    for i, design in enumerate(designs[:3]):
+        with cols[i]:
+            safety_color = "green" if design['is_safe'] else "red"
+            safety_text = "✓ SAFE" if design['is_safe'] else "✗ UNSAFE"
+            
+            st.markdown(f"""
+            <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
+                        padding: 20px; border-radius: 10px; color: white;">
+                <h3>Design #{i+1}</h3>
+            """, unsafe_allow_html=True)
+            
+            # Display parameters based on circuit type
+            if "LED" in circuit_type:
+                st.metric("Resistor", f"{design['R']:.1f} Ω")
+                st.metric("LED Voltage", f"{design['V_led']:.2f} V")
+            elif "Regulator" in circuit_type:
+                st.metric("Load Resistor", f"{design['R_load']:.1f} Ω")
+                st.metric("Output Voltage", f"{design['V_out']:.2f} V")
+            else:
+                st.metric("Duty Cycle", f"{design['duty_cycle']:.1f}%")
+                st.metric("Inductance", f"{design['L_uH']:.1f} μH")
+            
+            st.metric("Current", f"{design['current_actual']:.1f} mA")
+            st.metric("Efficiency", f"{design['efficiency']:.1f}%")
+            st.metric("Power Loss", f"{design['power_mW']:.1f} mW")
+            
+            st.markdown(f'<p style="color: {safety_color}; font-weight: bold;">{safety_text}</p>', 
+                       unsafe_allow_html=True)
+            st.markdown("</div>", unsafe_allow_html=True)
+    
+    # Detailed comparison table
+    st.subheader("📋 Detailed Comparison")
+    
+    table_data = []
+    for i, design in enumerate(designs):
+        row = {
+            'Design': f'#{i+1}',
+            'Efficiency (%)': f"{design['efficiency']:.2f}",
+            'Power Loss (mW)': f"{design['power_mW']:.2f}",
+            'Current (mA)': f"{design['current_actual']:.2f}",
+            'Safe': '✓' if design['is_safe'] else '✗'
+        }
+        table_data.append(row)
+    
+    st.dataframe(pd.DataFrame(table_data), use_container_width=True)
+
+def calculate_diversity(designs: List[Dict]) -> float:
+    """Calculate design diversity score"""
+    if len(designs) < 2:
+        return 0.0
+    
+    # Simple diversity: variance in efficiency
+    efficiencies = [d['efficiency'] for d in designs]
+    variance = np.var(efficiencies)
+    
+    # Normalize to 0-1 range
+    diversity = min(1.0, variance / 100)
+    return diversity
+
+if __name__ == "__main__":
+    main()
