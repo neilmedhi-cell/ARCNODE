@@ -281,43 +281,29 @@ class SmartGradientOptimizer:
         }
     
     def _initialize(self, circuit_type: str, V_supply: float, goal: str) -> Tuple[Dict, List]:
-        """Smart initialization based on goal"""
+        """DIVERSE initialization - spread across entire design space"""
         
         if circuit_type == 'led':
-            if goal == 'efficiency':
-                # High resistance, low current for efficiency
-                params = {
-                    'R': np.random.uniform(400, 800),
-                    'V_led': np.random.uniform(2.0, 3.0),
-                    'I_mA': np.random.uniform(10, 18)
-                }
-            elif goal == 'power':
-                # Lower resistance, moderate current
-                params = {
-                    'R': np.random.uniform(200, 500),
-                    'V_led': np.random.uniform(2.0, 2.8),
-                    'I_mA': np.random.uniform(15, 22)
-                }
-            else:
-                params = {
-                    'R': np.random.uniform(300, 600),
-                    'V_led': np.random.uniform(2.0, 3.0),
-                    'I_mA': np.random.uniform(12, 20)
-                }
+            # WIDE RANGES to ensure diversity
+            params = {
+                'R': np.random.uniform(100, 1500),      # Full range
+                'V_led': np.random.uniform(1.8, 3.3),   # All LED types
+                'I_mA': np.random.uniform(8, 28)        # Wide current range
+            }
             names = ['R', 'V_led', 'I_mA']
             
         elif circuit_type == 'regulator':
             params = {
-                'R_load': np.random.uniform(50, 200),
+                'R_load': np.random.uniform(20, 400),   # Wide range
                 'V_out': 5.0
             }
             names = ['R_load', 'V_out']
             
         else:  # buck
             params = {
-                'duty': np.random.uniform(0.3, 0.7),
-                'L_uH': np.random.uniform(50, 200),
-                'R_load': np.random.uniform(20, 80)
+                'duty': np.random.uniform(0.2, 0.8),    # Full duty cycle range
+                'L_uH': np.random.uniform(20, 500),     # Wide inductance range
+                'R_load': np.random.uniform(10, 150)    # Wide load range
             }
             names = ['duty', 'L_uH', 'R_load']
         
@@ -383,48 +369,158 @@ class SmartGradientOptimizer:
 # =============================================================================
 
 def create_efficiency_landscape(V_supply: float, circuit_type: str, 
-                                 physics: CircuitPhysics) -> go.Figure:
-    """3D efficiency landscape heatmap"""
+                                 physics: CircuitPhysics, designs: List[Dict]) -> go.Figure:
+    """3D efficiency landscape heatmap - ALL CIRCUIT TYPES"""
     
     if circuit_type == 'led':
-        # Create meshgrid
-        R_range = np.linspace(100, 1000, 30)
-        V_led_range = np.linspace(1.8, 3.2, 30)
+        # Create meshgrid for 2 parameters
+        R_range = np.linspace(100, 1500, 40)
+        V_led_range = np.linspace(1.8, 3.3, 40)
         R_grid, V_grid = np.meshgrid(R_range, V_led_range)
+        
+        # Fixed current for landscape
+        I_fixed = 20
         
         # Compute efficiency at each point
         efficiency_grid = np.zeros_like(R_grid)
         
         for i in range(R_grid.shape[0]):
             for j in range(R_grid.shape[1]):
-                result = physics.evaluate_led(V_supply, R_grid[i,j], V_grid[i,j], 20)
+                result = physics.evaluate_led(V_supply, R_grid[i,j], V_grid[i,j], I_fixed)
                 efficiency_grid[i,j] = result['efficiency'] if result['is_safe'] else 0
         
+        # Create surface
         fig = go.Figure(data=[go.Surface(
             x=R_range,
             y=V_led_range,
             z=efficiency_grid,
             colorscale='Viridis',
-            colorbar=dict(title="Efficiency (%)")
+            colorbar=dict(title="Efficiency (%)"),
+            contours=dict(
+                z=dict(show=True, usecolormap=True, highlightcolor="white", project=dict(z=True))
+            )
         )])
         
+        # Overlay design points on landscape
+        for i, design in enumerate(designs[:10]):
+            if design.get('is_safe', False):
+                fig.add_trace(go.Scatter3d(
+                    x=[design.get('R', 0)],
+                    y=[design.get('V_led', 0)],
+                    z=[design.get('efficiency', 0)],
+                    mode='markers+text',
+                    marker=dict(size=8, color='red', symbol='diamond'),
+                    text=[f"#{i+1}"],
+                    textposition="top center",
+                    name=f'Design #{i+1}',
+                    showlegend=False
+                ))
+        
         fig.update_layout(
-            title="Efficiency Landscape: R vs V_led",
+            title=f"Efficiency Landscape: R vs V_led (I={I_fixed}mA fixed)",
             scene=dict(
                 xaxis_title="Resistance (Ω)",
                 yaxis_title="LED Voltage (V)",
-                zaxis_title="Efficiency (%)"
+                zaxis_title="Efficiency (%)",
+                camera=dict(eye=dict(x=1.5, y=1.5, z=1.3))
             ),
-            height=600
+            height=700
         )
         
-    else:
-        # Placeholder for other circuits
-        fig = go.Figure()
-        fig.add_annotation(
-            text="Landscape visualization for this circuit type coming soon",
-            xref="paper", yref="paper",
-            x=0.5, y=0.5, showarrow=False
+    elif circuit_type == 'regulator':
+        # Regulator landscape: R_load vs V_supply
+        R_range = np.linspace(20, 400, 40)
+        V_range = np.linspace(max(7, V_supply-3), min(20, V_supply+3), 40)
+        R_grid, V_grid = np.meshgrid(R_range, V_range)
+        
+        efficiency_grid = np.zeros_like(R_grid)
+        
+        for i in range(R_grid.shape[0]):
+            for j in range(R_grid.shape[1]):
+                result = physics.evaluate_regulator(V_grid[i,j], R_grid[i,j], 5.0)
+                efficiency_grid[i,j] = result['efficiency'] if result['is_safe'] else 0
+        
+        fig = go.Figure(data=[go.Surface(
+            x=R_range,
+            y=V_range,
+            z=efficiency_grid,
+            colorscale='Viridis',
+            colorbar=dict(title="Efficiency (%)"),
+            contours=dict(
+                z=dict(show=True, usecolormap=True, highlightcolor="white", project=dict(z=True))
+            )
+        )])
+        
+        # Overlay designs
+        for i, design in enumerate(designs[:10]):
+            if design.get('is_safe', False):
+                fig.add_trace(go.Scatter3d(
+                    x=[design.get('R_load', 0)],
+                    y=[V_supply],
+                    z=[design.get('efficiency', 0)],
+                    mode='markers',
+                    marker=dict(size=8, color='red', symbol='diamond'),
+                    name=f'Design #{i+1}',
+                    showlegend=False
+                ))
+        
+        fig.update_layout(
+            title="Efficiency Landscape: Load Resistance vs Supply Voltage",
+            scene=dict(
+                xaxis_title="Load Resistance (Ω)",
+                yaxis_title="Supply Voltage (V)",
+                zaxis_title="Efficiency (%)"
+            ),
+            height=700
+        )
+        
+    else:  # buck
+        # Buck landscape: duty cycle vs load resistance
+        duty_range = np.linspace(0.2, 0.8, 40)
+        R_range = np.linspace(10, 150, 40)
+        D_grid, R_grid = np.meshgrid(duty_range, R_range)
+        
+        L_fixed = 100  # Fixed inductance
+        
+        efficiency_grid = np.zeros_like(D_grid)
+        
+        for i in range(D_grid.shape[0]):
+            for j in range(D_grid.shape[1]):
+                result = physics.evaluate_buck(V_supply, D_grid[i,j], L_fixed, R_grid[i,j])
+                efficiency_grid[i,j] = result['efficiency'] if result['is_safe'] else 0
+        
+        fig = go.Figure(data=[go.Surface(
+            x=duty_range * 100,  # Convert to percentage
+            y=R_range,
+            z=efficiency_grid,
+            colorscale='Viridis',
+            colorbar=dict(title="Efficiency (%)"),
+            contours=dict(
+                z=dict(show=True, usecolormap=True, highlightcolor="white", project=dict(z=True))
+            )
+        )])
+        
+        # Overlay designs
+        for i, design in enumerate(designs[:10]):
+            if design.get('is_safe', False):
+                fig.add_trace(go.Scatter3d(
+                    x=[design.get('duty_cycle', 0)],
+                    y=[design.get('R_load', 0)],
+                    z=[design.get('efficiency', 0)],
+                    mode='markers',
+                    marker=dict(size=8, color='red', symbol='diamond'),
+                    name=f'Design #{i+1}',
+                    showlegend=False
+                ))
+        
+        fig.update_layout(
+            title=f"Efficiency Landscape: Duty Cycle vs Load (L={L_fixed}μH fixed)",
+            scene=dict(
+                xaxis_title="Duty Cycle (%)",
+                yaxis_title="Load Resistance (Ω)",
+                zaxis_title="Efficiency (%)"
+            ),
+            height=700
         )
     
     return fig
@@ -613,14 +709,14 @@ def main():
         learning_rate = st.slider(
             "Learning Rate",
             min_value=0.05,
-            max_value=2.0,
-            value=0.5,
+            max_value=1.0,
+            value=0.3,
             step=0.05,
-            help="Step size for gradient descent (higher = faster but less stable)"
+            help="Step size for gradient descent (LOWER = more diverse designs, HIGHER = faster convergence)"
         )
         
-        if learning_rate > 1.5:
-            st.warning("⚠️ High learning rate may cause instability")
+        if learning_rate > 0.7:
+            st.warning("⚠️ High learning rate may reduce design diversity")
         
         max_iterations = st.slider(
             "Max Iterations",
@@ -732,17 +828,70 @@ def display_results(designs: List[Dict], circuit_type: str,
     
     with tab3:
         st.subheader("Efficiency Landscape")
-        fig = create_efficiency_landscape(V_supply, circuit_type, physics)
-        st.plotly_chart(fig, use_container_width=True)
         
-        st.markdown("**What you're seeing:** 3D surface showing efficiency across parameter space")
+        with st.spinner("Generating 3D landscape... (computing 1600 points)"):
+            fig = create_efficiency_landscape(V_supply, circuit_type, physics, designs)
+            st.plotly_chart(fig, use_container_width=True)
+        
+        st.markdown("""
+        **What you're seeing:** 
+        - 3D surface showing efficiency across parameter space
+        - Red diamonds = Your optimized designs
+        - Peaks = High efficiency regions
+        - Valleys = Low efficiency or unsafe regions
+        - Contour lines = Efficiency levels projected on base
+        """)
     
     with tab4:
         st.subheader("Design Space Exploration (Vector Embeddings)")
         fig = plot_3d_embeddings_animated(designs, circuit_type)
         st.plotly_chart(fig, use_container_width=True)
         
-        st.markdown("**What you're seeing:** Each design's path through 5D parameter space (reduced to 3D)")
+        st.markdown("""
+        **What you're seeing:** 
+        - Each design's path through 5D parameter space (reduced to 3D via PCA)
+        - If designs form a CUBE = all converged to same solution (BAD)
+        - If designs are SPREAD OUT = diverse solutions found (GOOD)
+        - Try LOWER learning rate for more diversity
+        """)
+        
+        # Calculate actual spread
+        if len(designs) >= 3:
+            encoder = CircuitEncoder()
+            vectors = []
+            for d in designs:
+                if 'R' in d or 'R_load' in d:
+                    if circuit_type == 'led':
+                        vec = encoder.encode(d.get('R', 0), d.get('V_led', 0), d.get('I_mA', 0), circuit_type)
+                    elif circuit_type == 'regulator':
+                        vec = encoder.encode(d.get('R_load', 0), d.get('V_out', 5.0), d.get('I_mA', 0), circuit_type)
+                    else:
+                        vec = encoder.encode(d.get('duty_cycle', 0)/100, d.get('V_out', 0), d.get('L_uH', 0), circuit_type)
+                    vectors.append(vec)
+            
+            if len(vectors) >= 2:
+                vectors_array = np.array(vectors)
+                pca = PCA(n_components=3)
+                vectors_3d = pca.fit_transform(vectors_array)
+                
+                # Calculate actual spread
+                spread_x = np.std(vectors_3d[:, 0])
+                spread_y = np.std(vectors_3d[:, 1])
+                spread_z = np.std(vectors_3d[:, 2])
+                total_spread = np.sqrt(spread_x**2 + spread_y**2 + spread_z**2)
+                
+                col1, col2, col3, col4 = st.columns(4)
+                col1.metric("X-Spread", f"{spread_x:.2f}")
+                col2.metric("Y-Spread", f"{spread_y:.2f}")
+                col3.metric("Z-Spread", f"{spread_z:.2f}")
+                col4.metric("Total Spread", f"{total_spread:.2f}")
+                
+                if total_spread < 0.5:
+                    st.error("🔴 CUBE DETECTED - Designs collapsed to one solution! Lower learning rate.")
+                elif total_spread < 1.5:
+                    st.warning("🟡 Low diversity - designs are similar")
+                else:
+                    st.success("🟢 Good diversity - designs are spread out")
     
     with tab5:
         display_analysis(designs)
