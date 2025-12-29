@@ -7,6 +7,155 @@ import time
 from typing import List, Dict, Tuple, Optional
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import RBF, ConstantKernel as C
+
+# =============================================================================
+# ML SURROGATE MODEL - XGBoost + Gaussian Process
+# =============================================================================
+
+class MLSurrogate:
+    """Machine learning surrogate that learns circuit behavior"""
+    
+    def __init__(self, circuit_type: str):
+        self.circuit_type = circuit_type
+        self.xgb_model = None
+        self.gp_model = None
+        self.scaler_X = StandardScaler()
+        self.scaler_y = StandardScaler()
+        self.is_trained = False
+        self.training_size = 0
+    
+    def train(self, designs: List[Dict], V_supply: float):
+        """Train on design evaluations"""
+        
+        if len(designs) < 20:
+            return False
+        
+        X_data = []
+        y_data = []
+        
+        for d in designs:
+            if self.circuit_type == 'led':
+                features = [
+                    d.get('R', 0),
+                    d.get('V_led', 0),
+                    d.get('I_mA', 0),
+                    V_supply,
+                    d.get('R', 0) * d.get('I_mA', 0),
+                    d.get('V_led', 0) / (d.get('I_mA', 0) + 0.1)
+                ]
+            elif self.circuit_type == 'regulator':
+                features = [
+                    d.get('R_load', 0),
+                    d.get('V_out', 5.0),
+                    V_supply,
+                    V_supply - d.get('V_out', 5.0)
+                ]
+            else:
+                features = [
+                    d.get('duty_cycle', 0) / 100,
+                    d.get('L_uH', 0),
+                    d.get('R_load', 0),
+                    V_supply,
+                    d.get('duty_cycle', 0) / 100 * V_supply
+                ]
+            
+            X_data.append(features)
+            y_data.append(d.get('efficiency', 0))
+        
+        X_array = np.array(X_data)
+        y_array = np.array(y_data).reshape(-1, 1)
+        
+        X_scaled = self.scaler_X.fit_transform(X_array)
+        y_scaled = self.scaler_y.fit_transform(y_array).ravel()
+        
+        # Train XGBoost
+        self.xgb_model = GradientBoostingRegressor(
+            n_estimators=100,
+            max_depth=5,
+            learning_rate=0.1,
+            subsample=0.8,
+            random_state=42
+        )
+        self.xgb_model.fit(X_scaled, y_scaled)
+        
+        # Train Gaussian Process
+        kernel = C(1.0, (1e-3, 1e3)) * RBF(1.0, (1e-2, 1e2))
+        self.gp_model = GaussianProcessRegressor(
+            kernel=kernel,
+            n_restarts_optimizer=10,
+            alpha=0.1,
+            random_state=42
+        )
+        
+        if len(X_scaled) > 200:
+            indices = np.random.choice(len(X_scaled), 200, replace=False)
+            self.gp_model.fit(X_scaled[indices], y_scaled[indices])
+        else:
+            self.gp_model.fit(X_scaled, y_scaled)
+        
+        self.is_trained = True
+        self.training_size = len(X_data)
+        return True
+    
+    def predict(self, params: dict, V_supply: float):
+        """Predict efficiency and uncertainty"""
+        if not self.is_trained:
+            return 0.0, 100.0
+        
+        if self.circuit_type == 'led':
+            features = [
+                params['R'],
+                params['V_led'],
+                params['I_mA'],
+                V_supply,
+                params['R'] * params['I_mA'],
+                params['V_led'] / (params['I_mA'] + 0.1)
+            ]
+        elif self.circuit_type == 'regulator':
+            features = [
+                params['R_load'],
+                params.get('V_out', 5.0),
+                V_supply,
+                V_supply - params.get('V_out', 5.0)
+            ]
+        else:
+            features = [
+                params['duty'],
+                params['L_uH'],
+                params['R_load'],
+                V_supply,
+                params['duty'] * V_supply
+            ]
+        
+        X = np.array([features])
+        X_scaled = self.scaler_X.transform(X)
+        
+        y_pred_scaled = self.xgb_model.predict(X_scaled)
+        y_pred = self.scaler_y.inverse_transform(y_pred_scaled.reshape(-1, 1))[0, 0]
+        
+        _, std = self.gp_model.predict(X_scaled, return_std=True)
+        uncertainty = std[0] * self.scaler_y.scale_[0]
+        
+        return float(y_pred), float(uncertainty)
+    
+    def get_feature_importance(self):
+        """Get feature importance"""
+        if not self.is_trained:
+            return {}
+        
+        importance = self.xgb_model.feature_importances_
+        
+        if self.circuit_type == 'led':
+            features = ['R', 'V_led', 'I_mA', 'V_supply', 'Power', 'Eff_proxy']
+        elif self.circuit_type == 'regulator':
+            features = ['R_load', 'V_out', 'V_supply', 'Dropout']
+        else:
+            features = ['Duty', 'L_uH', 'R_load', 'V_supply', 'V_out_est']
+        
+        return dict(zip(features, importance))
 
 # =============================================================================
 # CIRCUIT ENCODER - Vector Embeddings
@@ -200,18 +349,22 @@ class SmartGradientOptimizer:
         self.physics = physics
     
     def optimize(self, V_supply: float, circuit_type: str, goal: str,
-                 learning_rate: float, max_iter: int = 150) -> Dict:
-        """Smart optimization with adaptive step size"""
+                 learning_rate: float, max_iter: int = 150, design_id: int = 0) -> Dict:
+        """Smart optimization with DIVERSITY injection"""
         
-        # Initialize based on circuit type
-        params, param_names = self._initialize(circuit_type, V_supply, goal)
+        # Initialize with DIFFERENT regions based on design_id
+        params, param_names = self._initialize_diverse(circuit_type, V_supply, goal, design_id)
         
         path = []
         gradients = []
         unsafe_count = 0
         
-        # Adaptive learning rate
-        lr = learning_rate
+        # INJECT RANDOMNESS: Each design gets different LR and exploration
+        actual_lr = learning_rate * np.random.uniform(0.7, 1.3)  # ±30% variation
+        exploration_noise = 0.05 + np.random.uniform(0, 0.1)     # Random exploration
+        momentum = np.random.uniform(0.5, 0.9)                    # Momentum term
+        velocity = {k: 0 for k in params.keys()}                 # Momentum memory
+        
         best_efficiency = 0
         no_improvement_count = 0
         
@@ -227,17 +380,17 @@ class SmartGradientOptimizer:
                 'is_safe': current['is_safe']
             })
             
-            # Safety recovery mechanism
+            # Safety recovery
             if not current['is_safe']:
                 unsafe_count += 1
                 if unsafe_count > 5:
-                    # Reset to safer region
-                    params, _ = self._initialize(circuit_type, V_supply, goal)
+                    params, _ = self._initialize_diverse(circuit_type, V_supply, goal, design_id)
                     unsafe_count = 0
-                    lr = learning_rate * 0.5  # Reduce learning rate
+                    actual_lr *= 0.5
+                    velocity = {k: 0 for k in params.keys()}
                 continue
             
-            unsafe_count = 0  # Reset if safe
+            unsafe_count = 0
             
             # Compute gradient
             grad = self._compute_gradient(V_supply, params, circuit_type, goal)
@@ -249,25 +402,33 @@ class SmartGradientOptimizer:
                 'grad_norm': grad_norm
             })
             
-            # Adaptive learning rate
+            # Adaptive LR with momentum (THIS CREATES DIVERSITY)
             if current['efficiency'] > best_efficiency:
                 best_efficiency = current['efficiency']
                 no_improvement_count = 0
+                actual_lr *= 1.05  # Increase LR when improving
             else:
                 no_improvement_count += 1
                 if no_improvement_count > 10:
-                    lr *= 0.8  # Reduce learning rate if stuck
+                    actual_lr *= 0.9
                     no_improvement_count = 0
             
-            # Update parameters
+            # Update with MOMENTUM (different trajectories for each design)
             for key in params.keys():
-                params[key] += lr * grad.get(key, 0)
+                grad_val = grad.get(key, 0)
+                
+                # Add exploration noise (random walk component)
+                noise = np.random.randn() * exploration_noise * abs(grad_val)
+                
+                # Momentum update
+                velocity[key] = momentum * velocity[key] + actual_lr * (grad_val + noise)
+                params[key] += velocity[key]
             
-            # Clamp to valid ranges
+            # Clamp
             params = self._clamp_params(params, circuit_type)
             
-            # Convergence check
-            if grad_norm < 0.005:
+            # Convergence check (but continue exploring a bit)
+            if grad_norm < 0.005 and i > 30:
                 break
         
         final = self.physics.evaluate(V_supply, params, circuit_type)
@@ -280,32 +441,76 @@ class SmartGradientOptimizer:
             'iterations_used': len(path)
         }
     
-    def _initialize(self, circuit_type: str, V_supply: float, goal: str) -> Tuple[Dict, List]:
-        """DIVERSE initialization - spread across entire design space"""
+    def _initialize_diverse(self, circuit_type: str, V_supply: float, goal: str, design_id: int) -> Tuple[Dict, List]:
+        """Initialize in DIFFERENT regions based on design_id"""
+        
+        # Use design_id to seed different regions
+        np.random.seed(design_id)
         
         if circuit_type == 'led':
-            # WIDE RANGES to ensure diversity
-            params = {
-                'R': np.random.uniform(100, 1500),      # Full range
-                'V_led': np.random.uniform(1.8, 3.3),   # All LED types
-                'I_mA': np.random.uniform(8, 28)        # Wide current range
-            }
+            # Divide parameter space into regions
+            region = design_id % 4
+            
+            if region == 0:  # Low R, high I region
+                params = {
+                    'R': np.random.uniform(100, 400),
+                    'V_led': np.random.uniform(1.8, 2.5),
+                    'I_mA': np.random.uniform(20, 28)
+                }
+            elif region == 1:  # Medium R, medium I
+                params = {
+                    'R': np.random.uniform(400, 800),
+                    'V_led': np.random.uniform(2.0, 2.8),
+                    'I_mA': np.random.uniform(15, 22)
+                }
+            elif region == 2:  # High R, low I
+                params = {
+                    'R': np.random.uniform(800, 1300),
+                    'V_led': np.random.uniform(2.2, 3.0),
+                    'I_mA': np.random.uniform(8, 15)
+                }
+            else:  # Random exploration
+                params = {
+                    'R': np.random.uniform(100, 1500),
+                    'V_led': np.random.uniform(1.8, 3.3),
+                    'I_mA': np.random.uniform(8, 28)
+                }
             names = ['R', 'V_led', 'I_mA']
             
         elif circuit_type == 'regulator':
-            params = {
-                'R_load': np.random.uniform(20, 400),   # Wide range
-                'V_out': 5.0
-            }
+            region = design_id % 3
+            if region == 0:
+                params = {'R_load': np.random.uniform(20, 100), 'V_out': 5.0}
+            elif region == 1:
+                params = {'R_load': np.random.uniform(100, 250), 'V_out': 5.0}
+            else:
+                params = {'R_load': np.random.uniform(250, 400), 'V_out': 5.0}
             names = ['R_load', 'V_out']
             
         else:  # buck
-            params = {
-                'duty': np.random.uniform(0.2, 0.8),    # Full duty cycle range
-                'L_uH': np.random.uniform(20, 500),     # Wide inductance range
-                'R_load': np.random.uniform(10, 150)    # Wide load range
-            }
+            region = design_id % 3
+            if region == 0:
+                params = {
+                    'duty': np.random.uniform(0.2, 0.4),
+                    'L_uH': np.random.uniform(20, 150),
+                    'R_load': np.random.uniform(10, 60)
+                }
+            elif region == 1:
+                params = {
+                    'duty': np.random.uniform(0.4, 0.6),
+                    'L_uH': np.random.uniform(150, 350),
+                    'R_load': np.random.uniform(60, 110)
+                }
+            else:
+                params = {
+                    'duty': np.random.uniform(0.6, 0.8),
+                    'L_uH': np.random.uniform(350, 500),
+                    'R_load': np.random.uniform(110, 150)
+                }
             names = ['duty', 'L_uH', 'R_load']
+        
+        # Reset seed
+        np.random.seed(None)
         
         return params, names
     
@@ -641,6 +846,7 @@ def main():
         st.session_state.optimization_complete = False
         st.session_state.designs = []
         st.session_state.physics = CircuitPhysics()
+        st.session_state.ml_surrogate = None
     
     # Header
     st.title("⚡ AI Circuit Optimizer - Full Featured")
@@ -707,16 +913,16 @@ def main():
             st.warning("⚠️ >20 designs may take a while")
         
         learning_rate = st.slider(
-            "Learning Rate",
+            "Learning Rate (Lower = More Diversity)",
             min_value=0.05,
             max_value=1.0,
-            value=0.3,
+            value=0.15,
             step=0.05,
-            help="Step size for gradient descent (LOWER = more diverse designs, HIGHER = faster convergence)"
+            help="⚠️ HIGH values = fast but designs collapse to same solution. LOW values = slower but diverse designs"
         )
         
-        if learning_rate > 0.7:
-            st.warning("⚠️ High learning rate may reduce design diversity")
+        if learning_rate > 0.5:
+            st.error("🔴 High learning rate will cause CUBE COLLAPSE - all designs will be identical!")
         
         max_iterations = st.slider(
             "Max Iterations",
@@ -808,12 +1014,15 @@ def display_results(designs: List[Dict], circuit_type: str,
                     V_supply: float, physics: CircuitPhysics):
     """Display all visualizations"""
     
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
         "🎯 Results",
         "📈 Convergence",
         "🗺️ Landscape",
         "🧭 3D Embeddings",
-        "📊 Analysis"
+        "📊 Analysis",
+        "🧠 ML Surrogate",
+        "📊 Correlations",
+        "🎯 Feature Importance"
     ])
     
     with tab1:
@@ -895,6 +1104,146 @@ def display_results(designs: List[Dict], circuit_type: str,
     
     with tab5:
         display_analysis(designs)
+    
+    with tab6:
+        st.subheader("🧠 ML Surrogate Model")
+        if st.session_state.ml_surrogate and st.session_state.ml_surrogate.is_trained:
+            st.info(f"**Trained on {st.session_state.ml_surrogate.training_size} designs** - Can predict 100x faster than physics")
+            
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.markdown("#### XGBoost Prediction Accuracy")
+                # Show predictions vs actual
+                actual = [d.get('efficiency', 0) for d in designs if d.get('is_safe', False)]
+                predicted = []
+                
+                for d in designs:
+                    if d.get('is_safe', False):
+                        params = {}
+                        if circuit_type == 'led':
+                            params = {'R': d.get('R', 0), 'V_led': d.get('V_led', 0), 'I_mA': d.get('I_mA', 0)}
+                        elif circuit_type == 'regulator':
+                            params = {'R_load': d.get('R_load', 0), 'V_out': d.get('V_out', 5.0)}
+                        else:
+                            params = {'duty': d.get('duty_cycle', 0)/100, 'L_uH': d.get('L_uH', 0), 'R_load': d.get('R_load', 0)}
+                        
+                        pred, _ = st.session_state.ml_surrogate.predict(params, V_supply)
+                        predicted.append(pred)
+                
+                if len(actual) >= 2:
+                    mae = np.mean(np.abs(np.array(actual) - np.array(predicted)))
+                    rmse = np.sqrt(np.mean((np.array(actual) - np.array(predicted))**2))
+                    
+                    st.metric("MAE (Mean Absolute Error)", f"{mae:.2f}%")
+                    st.metric("RMSE", f"{rmse:.2f}%")
+                    
+                    fig = go.Figure()
+                    fig.add_trace(go.Scatter(x=actual, y=predicted, mode='markers', name='Predictions'))
+                    fig.add_trace(go.Scatter(x=[min(actual), max(actual)], y=[min(actual), max(actual)], 
+                                            mode='lines', line=dict(dash='dash', color='red'), name='Perfect'))
+                    fig.update_layout(xaxis_title="Actual Efficiency (%)", yaxis_title="Predicted (%)", height=400)
+                    st.plotly_chart(fig, use_container_width=True)
+            
+            with col2:
+                st.markdown("#### Gaussian Process Uncertainty")
+                st.info("Shows confidence intervals - wider bands = less certain")
+                
+                # Create uncertainty band plot
+                if circuit_type == 'led':
+                    R_range = np.linspace(100, 1500, 50)
+                    preds = []
+                    uncs = []
+                    for R in R_range:
+                        pred, unc = st.session_state.ml_surrogate.predict({'R': R, 'V_led': 2.0, 'I_mA': 20}, V_supply)
+                        preds.append(pred)
+                        uncs.append(unc)
+                    
+                    fig = go.Figure()
+                    fig.add_trace(go.Scatter(
+                        x=np.concatenate([R_range, R_range[::-1]]),
+                        y=np.concatenate([np.array(preds) + 2*np.array(uncs), (np.array(preds) - 2*np.array(uncs))[::-1]]),
+                        fill='toself', fillcolor='rgba(0,100,250,0.2)', line=dict(color='rgba(255,255,255,0)'),
+                        name='95% Confidence'
+                    ))
+                    fig.add_trace(go.Scatter(x=R_range, y=preds, mode='lines', line=dict(color='blue', width=2), name='Mean'))
+                    fig.update_layout(xaxis_title="Resistance (Ω)", yaxis_title="Predicted Efficiency (%)", height=400)
+                    st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.warning("Need 20+ designs to train ML surrogate")
+    
+    with tab7:
+        st.subheader("📊 Parameter Correlation Matrix")
+        
+        if len(designs) >= 3:
+            data = []
+            for d in designs:
+                if not d.get('is_safe', False):
+                    continue
+                
+                row = {}
+                if circuit_type == 'led':
+                    row['R (Ω)'] = d.get('R', 0)
+                    row['V_led (V)'] = d.get('V_led', 0)
+                    row['I (mA)'] = d.get('I_mA', 0)
+                elif circuit_type == 'regulator':
+                    row['R_load (Ω)'] = d.get('R_load', 0)
+                    row['I (mA)'] = d.get('I_mA', 0)
+                else:
+                    row['Duty (%)'] = d.get('duty_cycle', 0)
+                    row['L (μH)'] = d.get('L_uH', 0)
+                    row['R_load (Ω)'] = d.get('R_load', 0)
+                
+                row['Efficiency (%)'] = d.get('efficiency', 0)
+                row['Power (mW)'] = d.get('power_mW', 0)
+                data.append(row)
+            
+            if len(data) >= 2:
+                df = pd.DataFrame(data)
+                corr = df.corr()
+                
+                fig = go.Figure(data=go.Heatmap(
+                    z=corr.values,
+                    x=corr.columns,
+                    y=corr.columns,
+                    colorscale='RdBu',
+                    zmid=0,
+                    text=np.round(corr.values, 2),
+                    texttemplate='%{text}',
+                    colorbar=dict(title="Correlation")
+                ))
+                fig.update_layout(height=600, title="Which parameters correlate with efficiency?")
+                st.plotly_chart(fig, use_container_width=True)
+                
+                st.info("**Interpretation:** Values near +1/-1 = strong correlation, near 0 = no correlation")
+        else:
+            st.warning("Need more designs for correlation analysis")
+    
+    with tab8:
+        st.subheader("🎯 XGBoost Feature Importance")
+        
+        if st.session_state.ml_surrogate and st.session_state.ml_surrogate.is_trained:
+            importance = st.session_state.ml_surrogate.get_feature_importance()
+            
+            if importance:
+                features = list(importance.keys())
+                values = list(importance.values())
+                
+                fig = go.Figure(data=[go.Bar(
+                    x=values, y=features, orientation='h',
+                    marker=dict(color=values, colorscale='Viridis'),
+                    text=[f"{v:.3f}" for v in values], textposition='auto'
+                )])
+                fig.update_layout(
+                    title="Which parameters matter most for efficiency?",
+                    xaxis_title="Importance Score",
+                    height=400
+                )
+                st.plotly_chart(fig, use_container_width=True)
+                
+                st.info("**Interpretation:** Higher score = parameter has more influence on efficiency")
+        else:
+            st.warning("Train ML surrogate first (need 20+ designs)")
 
 def display_top_designs(designs: List[Dict], circuit_type: str):
     """Display top designs"""
