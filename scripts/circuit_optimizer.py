@@ -365,23 +365,24 @@ class SmartGradientOptimizer:
         self.physics = physics
     
     def optimize(self, V_supply: float, circuit_type: str, goal: str,
-                 learning_rate: float, max_iter: int = 150, design_id: int = 0) -> Dict:
-        """Smart optimization with DIVERSITY injection"""
+                 learning_rate: float, max_iter: int = 150, design_id: int = 0,
+                 target_current: Optional[float] = None) -> Dict:
+        """Smart optimization with DIVERSITY injection and current targeting"""
         
         # Initialize with DIFFERENT regions based on design_id
-        params, param_names = self._initialize_diverse(circuit_type, V_supply, goal, design_id)
+        params, param_names = self._initialize_diverse(circuit_type, V_supply, goal, design_id, target_current)
         
         path = []
         gradients = []
         unsafe_count = 0
         
-        # INJECT RANDOMNESS: Each design gets different LR and exploration
-        actual_lr = learning_rate * np.random.uniform(0.7, 1.3)  # ±30% variation
-        exploration_noise = 0.05 + np.random.uniform(0, 0.1)     # Random exploration
-        momentum = np.random.uniform(0.5, 0.9)                    # Momentum term
-        velocity = {k: 0 for k in params.keys()}                 # Momentum memory
+        # INJECT RANDOMNESS
+        actual_lr = learning_rate * np.random.uniform(0.7, 1.3)
+        exploration_noise = 0.05 + np.random.uniform(0, 0.1)
+        momentum = np.random.uniform(0.5, 0.9)
+        velocity = {k: 0 for k in params.keys()}
         
-        best_efficiency = 0
+        best_score = -999999
         no_improvement_count = 0
         
         for i in range(max_iter):
@@ -400,7 +401,7 @@ class SmartGradientOptimizer:
             if not current['is_safe']:
                 unsafe_count += 1
                 if unsafe_count > 5:
-                    params, _ = self._initialize_diverse(circuit_type, V_supply, goal, design_id)
+                    params, _ = self._initialize_diverse(circuit_type, V_supply, goal, design_id, target_current)
                     unsafe_count = 0
                     actual_lr *= 0.5
                     velocity = {k: 0 for k in params.keys()}
@@ -408,8 +409,8 @@ class SmartGradientOptimizer:
             
             unsafe_count = 0
             
-            # Compute gradient
-            grad = self._compute_gradient(V_supply, params, circuit_type, goal)
+            # Compute gradient WITH current penalty
+            grad = self._compute_gradient(V_supply, params, circuit_type, goal, target_current)
             
             grad_norm = np.sqrt(sum(g**2 for g in grad.values()))
             gradients.append({
@@ -418,32 +419,30 @@ class SmartGradientOptimizer:
                 'grad_norm': grad_norm
             })
             
-            # Adaptive LR with momentum (THIS CREATES DIVERSITY)
-            if current['efficiency'] > best_efficiency:
-                best_efficiency = current['efficiency']
+            # Adaptive LR
+            current_score = self._score(current, goal, target_current)
+            
+            if current_score > best_score:
+                best_score = current_score
                 no_improvement_count = 0
-                actual_lr *= 1.05  # Increase LR when improving
+                actual_lr *= 1.05
             else:
                 no_improvement_count += 1
                 if no_improvement_count > 10:
                     actual_lr *= 0.9
                     no_improvement_count = 0
             
-            # Update with MOMENTUM (different trajectories for each design)
+            # Update with MOMENTUM
             for key in params.keys():
                 grad_val = grad.get(key, 0)
-                
-                # Add exploration noise (random walk component)
                 noise = np.random.randn() * exploration_noise * abs(grad_val)
-                
-                # Momentum update
                 velocity[key] = momentum * velocity[key] + actual_lr * (grad_val + noise)
                 params[key] += velocity[key]
             
             # Clamp
             params = self._clamp_params(params, circuit_type)
             
-            # Convergence check (but continue exploring a bit)
+            # Convergence check
             if grad_norm < 0.005 and i > 30:
                 break
         
@@ -454,43 +453,72 @@ class SmartGradientOptimizer:
             **params,
             'optimization_path': path,
             'gradients': gradients,
-            'iterations_used': len(path)
+            'iterations_used': len(path),
+            'target_current': target_current
         }
     
-    def _initialize_diverse(self, circuit_type: str, V_supply: float, goal: str, design_id: int) -> Tuple[Dict, List]:
-        """Initialize in DIFFERENT regions based on design_id"""
+    def _initialize_diverse(self, circuit_type: str, V_supply: float, goal: str, 
+                           design_id: int, target_current: Optional[float] = None) -> Tuple[Dict, List]:
+        """Initialize in DIFFERENT regions with current targeting"""
         
-        # Use design_id to seed different regions
         np.random.seed(design_id)
         
         if circuit_type == 'led':
-            # Divide parameter space into regions
             region = design_id % 4
             
-            if region == 0:  # Low R, high I region
+            # If target current specified, calculate ideal R first
+            if target_current is not None:
+                # Start near ideal resistance for target current
+                V_led_estimate = 2.0 + np.random.uniform(-0.3, 0.3)
+                R_ideal = (V_supply - V_led_estimate) / (target_current / 1000)
+                R_ideal = np.clip(R_ideal, 100, 1500)
+                
+                # Add region-based variation around ideal
+                if region == 0:
+                    R_base = R_ideal * np.random.uniform(0.7, 0.9)
+                    I_base = target_current * np.random.uniform(0.9, 1.1)
+                elif region == 1:
+                    R_base = R_ideal * np.random.uniform(0.9, 1.1)
+                    I_base = target_current * np.random.uniform(0.95, 1.05)
+                elif region == 2:
+                    R_base = R_ideal * np.random.uniform(1.1, 1.3)
+                    I_base = target_current * np.random.uniform(0.85, 0.95)
+                else:
+                    R_base = R_ideal * np.random.uniform(0.8, 1.2)
+                    I_base = target_current * np.random.uniform(0.9, 1.1)
+                
                 params = {
-                    'R': np.random.uniform(100, 400),
-                    'V_led': np.random.uniform(1.8, 2.5),
-                    'I_mA': np.random.uniform(20, 28)
+                    'R': np.clip(R_base, 100, 1500),
+                    'V_led': V_led_estimate,
+                    'I_mA': np.clip(I_base, 8, 28)
                 }
-            elif region == 1:  # Medium R, medium I
-                params = {
-                    'R': np.random.uniform(400, 800),
-                    'V_led': np.random.uniform(2.0, 2.8),
-                    'I_mA': np.random.uniform(15, 22)
-                }
-            elif region == 2:  # High R, low I
-                params = {
-                    'R': np.random.uniform(800, 1300),
-                    'V_led': np.random.uniform(2.2, 3.0),
-                    'I_mA': np.random.uniform(8, 15)
-                }
-            else:  # Random exploration
-                params = {
-                    'R': np.random.uniform(100, 1500),
-                    'V_led': np.random.uniform(1.8, 3.3),
-                    'I_mA': np.random.uniform(8, 28)
-                }
+            else:
+                # Original region-based initialization
+                if region == 0:
+                    params = {
+                        'R': np.random.uniform(100, 400),
+                        'V_led': np.random.uniform(1.8, 2.5),
+                        'I_mA': np.random.uniform(20, 28)
+                    }
+                elif region == 1:
+                    params = {
+                        'R': np.random.uniform(400, 800),
+                        'V_led': np.random.uniform(2.0, 2.8),
+                        'I_mA': np.random.uniform(15, 22)
+                    }
+                elif region == 2:
+                    params = {
+                        'R': np.random.uniform(800, 1300),
+                        'V_led': np.random.uniform(2.2, 3.0),
+                        'I_mA': np.random.uniform(8, 15)
+                    }
+                else:
+                    params = {
+                        'R': np.random.uniform(100, 1500),
+                        'V_led': np.random.uniform(1.8, 3.3),
+                        'I_mA': np.random.uniform(8, 28)
+                    }
+            
             names = ['R', 'V_led', 'I_mA']
             
         elif circuit_type == 'regulator':
@@ -531,11 +559,11 @@ class SmartGradientOptimizer:
         return params, names
     
     def _compute_gradient(self, V_supply: float, params: Dict, 
-                          circuit_type: str, goal: str) -> Dict:
-        """Compute gradient for all parameters"""
+                          circuit_type: str, goal: str, target_current: Optional[float] = None) -> Dict:
+        """Compute gradient for all parameters WITH current penalty"""
         
         base = self.physics.evaluate(V_supply, params, circuit_type)
-        base_score = self._score(base, goal)
+        base_score = self._score(base, goal, target_current)
         
         gradients = {}
         delta = 0.1
@@ -549,26 +577,46 @@ class SmartGradientOptimizer:
             params_plus[key] = params[key] + delta
             
             result_plus = self.physics.evaluate(V_supply, params_plus, circuit_type)
-            score_plus = self._score(result_plus, goal)
+            score_plus = self._score(result_plus, goal, target_current)
             
             gradients[key] = (score_plus - base_score) / delta
         
         return gradients
     
-    def _score(self, result: Dict, goal: str) -> float:
-        """Score based on optimization goal"""
+    def _score(self, result: Dict, goal: str, target_current: Optional[float] = None) -> float:
+        """Score based on optimization goal WITH current target penalty"""
         if not result['is_safe']:
             return -1000  # Heavy penalty
         
+        base_score = 0
+        
         if goal == 'efficiency':
-            return result['efficiency']
+            base_score = result['efficiency']
         elif goal == 'power':
-            return -result['power_mW']  # Minimize power loss
+            base_score = -result['power_mW']
         elif goal == 'cost':
-            # Simple cost model: prefer lower current and resistance
-            return result['efficiency'] - result['current_actual'] * 0.1
+            base_score = result['efficiency'] - result['current_actual'] * 0.1
         else:  # balanced
-            return result['efficiency'] - result['power_mW'] * 0.05
+            base_score = result['efficiency'] - result['power_mW'] * 0.05
+        
+        # CURRENT TARGET PENALTY (if specified)
+        if target_current is not None:
+            actual_current = result.get('current_actual', 0)
+            current_error = abs(actual_current - target_current)
+            
+            # Penalty scales with deviation
+            if current_error < 2:  # Within 2mA tolerance
+                penalty = 0
+            elif current_error < 5:  # 2-5mA off
+                penalty = current_error * 2
+            else:  # >5mA off - heavy penalty
+                penalty = 10 + current_error * 5
+            
+            base_score -= penalty
+            
+            logger.debug(f"Current: target={target_current:.1f}mA, actual={actual_current:.1f}mA, error={current_error:.1f}mA, penalty={penalty:.1f}")
+        
+        return base_score
     
     def _clamp_params(self, params: Dict, circuit_type: str) -> Dict:
         """Clamp to valid ranges"""
