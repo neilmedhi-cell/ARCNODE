@@ -4,12 +4,28 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import time
+import logging
 from typing import List, Dict, Tuple, Optional
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, ConstantKernel as C
+from datetime import datetime
+
+# =============================================================================
+# LOGGING SETUP
+# =============================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('circuit_optimizer.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # ML SURROGATE MODEL - XGBoost + Gaussian Process
@@ -1107,70 +1123,195 @@ def display_results(designs: List[Dict], circuit_type: str,
     
     with tab6:
         st.subheader("🧠 ML Surrogate Model")
-        if st.session_state.ml_surrogate and st.session_state.ml_surrogate.is_trained:
-            st.info(f"**Trained on {st.session_state.ml_surrogate.training_size} designs** - Can predict 100x faster than physics")
+        
+        # Debug info
+        ml_available = st.session_state.ml_surrogate is not None
+        ml_trained = ml_available and st.session_state.ml_surrogate.is_trained
+        
+        logger.info(f"Tab 6 - ML Surrogate check: available={ml_available}, trained={ml_trained}")
+        
+        if ml_trained:
+            surrogate = st.session_state.ml_surrogate
+            
+            st.success(f"✅ **ML Model Active** - Trained on {surrogate.training_size} designs")
+            st.info("**What this does:** Predicts circuit efficiency 100x faster than physics simulation. Used for rapid design exploration.")
             
             col1, col2 = st.columns(2)
             
             with col1:
                 st.markdown("#### XGBoost Prediction Accuracy")
-                # Show predictions vs actual
-                actual = [d.get('efficiency', 0) for d in designs if d.get('is_safe', False)]
-                predicted = []
                 
-                for d in designs:
-                    if d.get('is_safe', False):
-                        params = {}
-                        if circuit_type == 'led':
-                            params = {'R': d.get('R', 0), 'V_led': d.get('V_led', 0), 'I_mA': d.get('I_mA', 0)}
-                        elif circuit_type == 'regulator':
-                            params = {'R_load': d.get('R_load', 0), 'V_out': d.get('V_out', 5.0)}
-                        else:
-                            params = {'duty': d.get('duty_cycle', 0)/100, 'L_uH': d.get('L_uH', 0), 'R_load': d.get('R_load', 0)}
-                        
-                        pred, _ = st.session_state.ml_surrogate.predict(params, V_supply)
-                        predicted.append(pred)
+                # Compare ML predictions vs actual physics
+                actual_eff = []
+                predicted_eff = []
                 
-                if len(actual) >= 2:
-                    mae = np.mean(np.abs(np.array(actual) - np.array(predicted)))
-                    rmse = np.sqrt(np.mean((np.array(actual) - np.array(predicted))**2))
+                for d in designs[:min(50, len(designs))]:  # Limit to 50 for speed
+                    if not d.get('is_safe', False):
+                        continue
                     
-                    st.metric("MAE (Mean Absolute Error)", f"{mae:.2f}%")
-                    st.metric("RMSE", f"{rmse:.2f}%")
+                    # Get actual efficiency
+                    actual_eff.append(d.get('efficiency', 0))
                     
+                    # Get ML prediction
+                    params = {}
+                    if circuit_type == 'led':
+                        params = {'R': d.get('R', 0), 'V_led': d.get('V_led', 0), 'I_mA': d.get('I_mA', 0)}
+                    elif circuit_type == 'regulator':
+                        params = {'R_load': d.get('R_load', 0), 'V_out': d.get('V_out', 5.0)}
+                    else:
+                        params = {'duty': d.get('duty_cycle', 0)/100, 'L_uH': d.get('L_uH', 0), 'R_load': d.get('R_load', 0)}
+                    
+                    pred, _ = surrogate.predict(params, V_supply)
+                    predicted_eff.append(pred)
+                
+                if len(actual_eff) >= 2:
+                    actual_arr = np.array(actual_eff)
+                    pred_arr = np.array(predicted_eff)
+                    
+                    mae = np.mean(np.abs(actual_arr - pred_arr))
+                    rmse = np.sqrt(np.mean((actual_arr - pred_arr)**2))
+                    r2 = 1 - np.sum((actual_arr - pred_arr)**2) / np.sum((actual_arr - np.mean(actual_arr))**2)
+                    
+                    col1a, col1b, col1c = st.columns(3)
+                    col1a.metric("MAE", f"{mae:.2f}%")
+                    col1b.metric("RMSE", f"{rmse:.2f}%")
+                    col1c.metric("R² Score", f"{r2:.3f}")
+                    
+                    # Scatter plot
                     fig = go.Figure()
-                    fig.add_trace(go.Scatter(x=actual, y=predicted, mode='markers', name='Predictions'))
-                    fig.add_trace(go.Scatter(x=[min(actual), max(actual)], y=[min(actual), max(actual)], 
-                                            mode='lines', line=dict(dash='dash', color='red'), name='Perfect'))
-                    fig.update_layout(xaxis_title="Actual Efficiency (%)", yaxis_title="Predicted (%)", height=400)
+                    fig.add_trace(go.Scatter(
+                        x=actual_eff, y=predicted_eff, 
+                        mode='markers',
+                        marker=dict(size=8, color='blue', opacity=0.6),
+                        name='Predictions'
+                    ))
+                    fig.add_trace(go.Scatter(
+                        x=[min(actual_eff), max(actual_eff)], 
+                        y=[min(actual_eff), max(actual_eff)],
+                        mode='lines',
+                        line=dict(dash='dash', color='red', width=2),
+                        name='Perfect Prediction'
+                    ))
+                    fig.update_layout(
+                        xaxis_title="Actual Efficiency (%)",
+                        yaxis_title="ML Predicted (%)",
+                        height=350,
+                        showlegend=True
+                    )
                     st.plotly_chart(fig, use_container_width=True)
+                    
+                    if r2 > 0.9:
+                        st.success("🟢 Excellent prediction accuracy!")
+                    elif r2 > 0.7:
+                        st.info("🟡 Good prediction accuracy")
+                    else:
+                        st.warning("🟠 Moderate accuracy - may need more training data")
             
             with col2:
                 st.markdown("#### Gaussian Process Uncertainty")
-                st.info("Shows confidence intervals - wider bands = less certain")
+                st.info("**Confidence bands** - Wider = less certain, Narrower = confident")
                 
-                # Create uncertainty band plot
+                # Create uncertainty sweep
                 if circuit_type == 'led':
-                    R_range = np.linspace(100, 1500, 50)
+                    param_range = np.linspace(100, 1500, 60)
+                    param_name = "Resistance (Ω)"
                     preds = []
                     uncs = []
-                    for R in R_range:
-                        pred, unc = st.session_state.ml_surrogate.predict({'R': R, 'V_led': 2.0, 'I_mA': 20}, V_supply)
+                    for val in param_range:
+                        pred, unc = surrogate.predict({'R': val, 'V_led': 2.0, 'I_mA': 20}, V_supply)
                         preds.append(pred)
                         uncs.append(unc)
-                    
-                    fig = go.Figure()
-                    fig.add_trace(go.Scatter(
-                        x=np.concatenate([R_range, R_range[::-1]]),
-                        y=np.concatenate([np.array(preds) + 2*np.array(uncs), (np.array(preds) - 2*np.array(uncs))[::-1]]),
-                        fill='toself', fillcolor='rgba(0,100,250,0.2)', line=dict(color='rgba(255,255,255,0)'),
-                        name='95% Confidence'
-                    ))
-                    fig.add_trace(go.Scatter(x=R_range, y=preds, mode='lines', line=dict(color='blue', width=2), name='Mean'))
-                    fig.update_layout(xaxis_title="Resistance (Ω)", yaxis_title="Predicted Efficiency (%)", height=400)
-                    st.plotly_chart(fig, use_container_width=True)
+                
+                elif circuit_type == 'regulator':
+                    param_range = np.linspace(20, 400, 60)
+                    param_name = "Load Resistance (Ω)"
+                    preds = []
+                    uncs = []
+                    for val in param_range:
+                        pred, unc = surrogate.predict({'R_load': val, 'V_out': 5.0}, V_supply)
+                        preds.append(pred)
+                        uncs.append(unc)
+                
+                else:
+                    param_range = np.linspace(0.2, 0.8, 60)
+                    param_name = "Duty Cycle"
+                    preds = []
+                    uncs = []
+                    for val in param_range:
+                        pred, unc = surrogate.predict({'duty': val, 'L_uH': 100, 'R_load': 50}, V_supply)
+                        preds.append(pred)
+                        uncs.append(unc)
+                    param_range = param_range * 100  # Convert to percentage
+                
+                preds = np.array(preds)
+                uncs = np.array(uncs)
+                
+                # Plot uncertainty bands
+                fig = go.Figure()
+                
+                # 95% confidence band (±2σ)
+                fig.add_trace(go.Scatter(
+                    x=np.concatenate([param_range, param_range[::-1]]),
+                    y=np.concatenate([preds + 2*uncs, (preds - 2*uncs)[::-1]]),
+                    fill='toself',
+                    fillcolor='rgba(0,100,250,0.2)',
+                    line=dict(color='rgba(255,255,255,0)'),
+                    name='95% Confidence',
+                    showlegend=True
+                ))
+                
+                # Mean prediction
+                fig.add_trace(go.Scatter(
+                    x=param_range,
+                    y=preds,
+                    mode='lines',
+                    line=dict(color='blue', width=3),
+                    name='GP Mean'
+                ))
+                
+                # Actual design points
+                if circuit_type == 'led':
+                    actual_x = [d.get('R', 0) for d in designs if d.get('is_safe', False)]
+                elif circuit_type == 'regulator':
+                    actual_x = [d.get('R_load', 0) for d in designs if d.get('is_safe', False)]
+                else:
+                    actual_x = [d.get('duty_cycle', 0) for d in designs if d.get('is_safe', False)]
+                
+                actual_y = [d.get('efficiency', 0) for d in designs if d.get('is_safe', False)]
+                
+                fig.add_trace(go.Scatter(
+                    x=actual_x[:50],  # Limit for clarity
+                    y=actual_y[:50],
+                    mode='markers',
+                    marker=dict(size=6, color='red', symbol='x', line=dict(width=2)),
+                    name='Actual Points'
+                ))
+                
+                fig.update_layout(
+                    xaxis_title=param_name,
+                    yaxis_title="Efficiency (%)",
+                    height=350,
+                    hovermode='x'
+                )
+                st.plotly_chart(fig, use_container_width=True)
+        
         else:
-            st.warning("Need 20+ designs to train ML surrogate")
+            st.warning(f"⚠️ **ML Surrogate not available**")
+            
+            # Show why
+            if len(designs) < 20:
+                st.error(f"Need at least 20 designs to train. Currently have: {len(designs)}")
+                st.info("💡 Generate more designs (increase 'Number of Designs' slider)")
+            else:
+                st.error(f"Training failed even though you have {len(designs)} designs")
+                st.info("💡 Check the log file `circuit_optimizer.log` for error details")
+                
+                # Show what we tried to train on
+                safe_count = sum(1 for d in designs if d.get('is_safe', False))
+                st.metric("Safe Designs Available", f"{safe_count}/{len(designs)}")
+                
+                if safe_count < 20:
+                    st.warning("Not enough SAFE designs (need 20+). Try lowering learning rate or adjusting voltage.")
     
     with tab7:
         st.subheader("📊 Parameter Correlation Matrix")
@@ -1226,24 +1367,47 @@ def display_results(designs: List[Dict], circuit_type: str,
             importance = st.session_state.ml_surrogate.get_feature_importance()
             
             if importance:
-                features = list(importance.keys())
-                values = list(importance.values())
+                sorted_items = sorted(importance.items(), key=lambda x: x[1], reverse=True)
+                features = [item[0] for item in sorted_items]
+                values = [item[1] for item in sorted_items]
                 
                 fig = go.Figure(data=[go.Bar(
-                    x=values, y=features, orientation='h',
-                    marker=dict(color=values, colorscale='Viridis'),
-                    text=[f"{v:.3f}" for v in values], textposition='auto'
+                    x=values, 
+                    y=features, 
+                    orientation='h',
+                    marker=dict(
+                        color=values, 
+                        colorscale='Viridis',
+                        showscale=True,
+                        colorbar=dict(title="Importance")
+                    ),
+                    text=[f"{v:.3f}" for v in values], 
+                    textposition='auto'
                 )])
+                
                 fig.update_layout(
                     title="Which parameters matter most for efficiency?",
-                    xaxis_title="Importance Score",
-                    height=400
+                    xaxis_title="Importance Score (higher = more influential)",
+                    yaxis_title="Parameter",
+                    height=400,
+                    margin=dict(l=120)
                 )
                 st.plotly_chart(fig, use_container_width=True)
                 
-                st.info("**Interpretation:** Higher score = parameter has more influence on efficiency")
+                # Explanation
+                st.markdown("**Interpretation:**")
+                st.info(f"**Most important:** {features[0]} (score: {values[0]:.3f}) - This parameter has the biggest impact on efficiency")
+                st.info(f"**Least important:** {features[-1]} (score: {values[-1]:.3f}) - Changing this has minimal effect")
+                
+                st.markdown("""
+                **What this means for design:**
+                - Focus optimization efforts on high-importance parameters
+                - Low-importance parameters can use standard/cheap values
+                - Helps prioritize which measurements/specs matter most
+                """)
         else:
-            st.warning("Train ML surrogate first (need 20+ designs)")
+            st.warning("ML Surrogate must be trained first")
+            st.info("Generate 20+ designs to enable this feature")
 
 def display_top_designs(designs: List[Dict], circuit_type: str):
     """Display top designs"""
